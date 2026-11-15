@@ -1,135 +1,203 @@
-# ecc_sram
+# ECC 8T SRAM Using Error Direction to Detect Silent Miscorrections
 
-ETRI 0.5 µm CMOS(NSPL 2P3M 5 V) 마이칩(MyChip) 공정으로 만드는 **오류 방향을 이용해 무증상 오정정을 검출하는 ECC 8T SRAM** 칩.
+A 16-word × 8-bit 8T SRAM test chip for measuring how ECC handles real low-voltage bit errors. It combines extended Hamming (8,4) SEC-DED, on-chip fault injection and a direction-aware decoder that detects the 3-bit errors a standard SEC-DED decoder silently miscorrects.
 
-- 맞춤 8T SRAM 어레이 15행 × 8열 + 표준셀 기준 워드(주소 15) = 16워드, 워드마다 데이터 4비트 + 검사 4비트
-- Hamming(8,4) SEC-DED. 외부 핀으로 결함을 넣는다: 쓰기 때 1/2/3비트 저장 오류, 읽기 때 1/2비트 오류, 저장된 코드워드 원시 보기
-- 셀 전원 VDDA와 비트라인 드라이버 전원 VDDW를 따로 뺐다. 이 둘을 낮춰 보존 실패·읽기 실패·쓰기 실패 같은 **실제 물리 결함**을 만들고, ECC가 그것을 고치고 검출하는지 측정한다
-- **방향을 아는 복호**: 저전압 읽기·쓰기 실패는 0 → 1 한 방향이다. 읽기 모드 11의 방향 보기(FI_POS 011)는 이 방향을 알고 같은 부호·같은 저장 비트를 다시 판정해, 표준 SEC-DED가 틀린 값으로 고치는(SEC만 나오는) 한 방향 3비트 오류 112가지를 모두 검출하고 데이터 0 워드의 2비트 오류는 고친다. 복호는 코어 위쪽의 조합 논리 블록 `ecc_dec`가 한다(새 핀 없음)
-- 제출: 2026년 4차(신청서·DB 마감 12/7)
+ETRI 0.5 µm CMOS (5 V), 1.9 × 1.9 mm, 28 pins. Designed with open-source tools for the MyChip MPW, 2026 round 4.
 
-**최종 보고서**: [docs/report.md](docs/report.md) — 칩의 목표, 구성, 동작, 검증 결과, 제출 준비, 측정 계획을 한 문서로 정리했다. 사양은 [docs/spec.md](docs/spec.md), 단계별 검증 기록과 판단은 [docs/verification.md](docs/verification.md).
+![Chip block diagram with the write and read paths](docs/img/block_en.png)
 
-**최종 GDS**: [`designs/etri050/chip/final/ecc_sram_Top.gds.gz`](designs/etri050/chip/final) (최상위 셀 `ecc_sram_Top`, 재검사 기록 `check_report.txt`), 제출 파일 `ecc_sram_Top.zip`과 신청서용 DRC·LVS 화면도 같은 폴더에 있다. 칩 주제, 각 부분의 기능, Codespaces에서 결과물 보는 법은 [docs/guide.md](docs/guide.md).
+## The idea
 
-## 검증 결과
+An extended Hamming (8,4) code corrects any 1-bit error and detects any 2-bit error. A 3-bit error is different: the syndrome points to a bit that was never wrong, the decoder flips it, and the output is wrong data with SEC = 1. From outside this looks like a normal single-bit correction, so the error goes unnoticed (silent miscorrection).
 
-| 블록 | 결과 |
+When VDDA or VDDW is lowered, reads and writes in this 8T SRAM fail in one direction only: a bit that should be 0 comes back as 1. A bit that reads 0 can therefore be trusted. The direction-aware decoder uses this. It only corrects bits that read 1, and when the syndrome points to a bit that reads 0, it reports the word as detected instead of miscorrecting it.
+
+All 0 → 1 error patterns on the 16 codewords:
+
+| Wrong bits | Patterns | Standard SEC-DED | Direction-aware |
+|---|---|---|---|
+| 1 | 64 | 64 corrected | 64 corrected |
+| 2 | 112 | 112 detected | 28 corrected, 84 detected |
+| 3 | 112 | 112 miscorrected (wrong data, SEC = 1) | 112 detected |
+
+The chip makes real failures by lowering the cell supplies and reads the same stored words with both decoders, so the two can be compared on silicon.
+
+## How it works
+
+Storage is 16 words × 8 bits (4 data + 4 check). Addresses 0–14 are in the full-custom 8T array (15 rows × 8 columns). Address 15 is a reference word made of 8 standard-cell flip-flops, so the ECC and fault injection can still be shown if the array does not work.
+
+- Write path (top row): DIN[3:0] → encoder → write fault injection → write driver → 8T cells in the row chosen by the row decoder. Bits flipped here are stored in the cells (stored error).
+- Read path (bottom row): 8T cells → read circuit (precharge, keeper, sense) → read fault injection → decoder block → DOUT[3:0], SEC, DED. Bits flipped here leave the stored value unchanged (transient error).
+- Decoder: normal reads use standard SEC-DED. Read mode 11 selects, through FI_POS, the direction view (direction-aware decoding) or the raw view (the stored 8 bits, 4 at a time, without correction).
+- Supplies: only the cell supply VDDA and the write-driver supply VDDW have their own pins and are lowered in tests. The control and decoder blocks, the read circuit and the word lines stay at VDD = 5 V, so a failure made in the cells is always judged at the nominal voltage.
+
+| FI_MODE | Write (WE = 1), k = FI_POS | Read (WE = 0) |
+|---|---|---|
+| 00 | store the codeword | normal read |
+| 01 | flip bit k | flip bit k after sensing |
+| 10 | flip bits k, k^1 | flip bits k, k^1 |
+| 11 | flip bits k, k^1, k^2 | FI_POS 011: direction view (0 → 1), 010: direction view (1 → 0), others: raw view |
+
+Standard decoding gives {SEC, DED} = 10 for a corrected single error and 01 for a detected double error. The direction view adds 11 for two corrected bits. The code, every mode and the pinout are in [docs/spec.md](docs/spec.md).
+
+## Layout
+
+<p align="center"><img src="docs/img/chip_en.png" alt="Chip layout with pad names" width="600"></p>
+
+| Part | Details |
 |---|---|
-| 8T 셀 회로 모의 (PDK 260820 모델) | 45조건 쓰기·읽기 통과, 보존 전압 TT 0.37 V, 읽기 Vmin(VDDA) TT 1.42 V, 쓰기 Vmin(VDDW) TT 1.86 V(비트라인 25 fF로 둔 셀 모의) |
-| 8T 셀·15×8 어레이 레이아웃 | Magic DRC 0, KLayout DRC 0, LVS 일치, Calibre 전용 73규칙·금속 규칙·안테나 0 |
-| SRAM 매크로(어레이 + 컬럼 회로), 디커플링 | 같은 검사 모두 0·일치. 후모의 5 코너 + VDDA 2 V, 240비트씩 오류 0 |
-| SRAM 매크로 저전압 모의 (추출 넷리스트, 기생 C × 1.5) | 읽기·쓰기 실패 모두 0 → 1 한 방향. 읽기 Vmin TT 1.40–1.45 V(셀 모의와 같음), 쓰기 Vmin TT 약 1.35 V, 코너 1.2–1.5 V(비트라인 기생 C가 쓰기를 도와 셀 모의보다 0.4–0.5 V 낮음, [verification.md](docs/verification.md) 15절) |
-| 제어 블록 ecc_fi_ctrl, 복호 블록 ecc_dec | 칩 코어 논리 시험 235,865회 비교(방향 보기 30,206회)와 ecc_dec 입력 2,048가지 전수 시험이 RTL·게이트·배치 후·고정 넷리스트에서 통과, 틀린 RTL 14개 모두 잡힘. 두 블록 평면 LVS 일치, DRC 0, 매크로 고정 |
-| 패드 링·칩 조립 | 칩 전체 공식 DRC 0, Calibre 전용 0, 안테나 0, 코어 LVS 일치(3,982 소자), 기판·우물 접점 모두 전원 금속, 제출 GDS 검사 통과 |
-| 칩 코어 트랜지스터 모의 (코어 전체 추출) | TT 27 °C 5 V, SS 125 °C 4.5 V, FF 0 °C 5.5 V, VDDA·VDDW 2.0 V: 쓰기·읽기·결함 주입·방향 보기 25번 읽기 모두 ECC 모델과 같음 |
-| 최종 GDS | GitHub Codespaces(IIC-OSIC-TOOLS 2026.10)에서 `chip/check_all.sh --save`: 소스에서 블록과 칩을 다시 만들어 위 검사를 모두 다시 통과한 GDS를 `chip/final`에 저장(4,742,062 B, sha256 14540645…72a1eb). 제출 zip은 그 GDS로 제출 GDS 검사를 다시 통과시켜 만듦. 로컬 도구로 만든 이전 GDS와 19개 층 모두 XOR 0 |
+| Die | 1.9 × 1.9 mm standard frame (MPW_PAD_28pin), core 1.016 × 1.016 mm |
+| Pads | 28 ETRI GPIO cells: 15 inputs (PIC), 6 outputs (POB8), 2 PVDD, 3 PVSS, 2 PANA for VDDA and VDDW (PADR port) |
+| Control block `ecc_fi_ctrl` | encoder, fault injection, row decoder, reference word. Verilog → Yosys → qflow, 308 standard cells, 483.6 × 517.15 µm |
+| SRAM macro | 8T array and column circuits, full custom (Python generators for Magic), 181.5 × 498.9 µm |
+| Decoder block `ecc_dec` | combinational logic, 182 standard cells, 456.6 × 225.9 µm |
+| Decoupling | 28.5 pF on VDDA, 57 pF on VDDW (NMOS gate capacitance) |
+| 8T cell | 18.0 × 27.3 µm. Read current does not pass through the storage nodes, so a read does not disturb the cell (1.5 mV at most in simulation) |
 
-선례로 정한 것(ETRI 문의 없이): VDDA·VDDW는 PANA PADR, 전원 패드 PVDD 2·PVSS 3, 출력 POB8 — 근거는 docs/verification.md 7절.
+## Verification
 
-## 구성
+Simulations use ngspice with the ETRI PDK 260820 models.
 
-```
-.devcontainer/            Codespaces/Dev Container (IIC-OSIC-TOOLS 이미지 + noVNC 데스크톱)
-scripts/
-  setup-all.sh            처음 한 번: 킷 받기 + PDK 모델 꺼내기 + qflow 설치
-  setup-etri050.sh        ETRI050 디자인 킷을 .pdk/ 로 받고 Magic·KLayout 설정
-  get-models.sh           킷 안의 PDK(260820) 압축에서 모델 두 개를 sim/models 로 꺼냄
-  install-qflow-etri050.sh  qflow, graywolf, qrouter
-  etri050-env.sh          magic-etri, klayout-etri, etri-check 같은 셸 함수
-  smoke-test.sh           도구·킷·모델 점검
-  extra_checks.sh         킷 KLayout 덱이 안 보는 규칙: calibre_rules.py, metal_rules.py, antenna_rules.py
-  fill_notches.py, snap_grid.py   qflow 결과의 금속 틈 메우기, 0.01 µm 격자 맞추기
-  mychip_gds_check.py     제출 GDS 자체 검사(층, 격자, 스크라이브 레인, 패드 개구 …)
-  render_gds.py, doc_figures.py   GDS를 PNG로 그리기, docs/img 그림 다시 그리기
-  gds_xor.py              두 GDS의 도형 비교(층마다 XOR 면적)
-  tap_check.py            기판·우물 접점이 모두 금속으로 전원 패드에 이어지는지(LVS가 못 보는 것)
-  float_metal.py          어디에도 이어지지 않은 금속 조각 찾기
-designs/etri050/
-  gen/sram8t.py           8T 셀과 어레이 레이아웃 생성기(Magic), 비교용 넷리스트
-  gen/colper.py           어레이 아래 컬럼 회로, 어레이와 합친 SRAM 매크로(sram_macro)
-  gen/decap.py            VDDW·VDDA 디커플링(MOS 커패시터)
-  sim/cell/               셀·컬럼 트랜지스터 수준 모의(코너, 보존 전압, 읽기 Vmin, 보존 시간, 쓰기 실패 방향)
-  sim/post/array_post.py  그린 어레이(또는 --macro: 매크로 전체)를 추출해 쓰기·읽기 모의
-  ctrl/                   제어 블록 ecc_fi_ctrl과 복호 블록 ecc_dec: RTL, 테스트벤치, 합성, qflow 배치·배선, 매크로 고정
-  ctrl/macro/             고정한 두 블록(GDS, 넷리스트, 핀 좌표)
-  chip/                   패드 링(pins.csv, run_pad_ring.sh), 칩 조립(assemble.py), 코어 LVS(core_lvs.py)
-  chip/check_all.sh       소스에서 전체를 다시 만들고 모든 검사, --save면 통과한 GDS를 chip/final에 저장
-  chip/final/             최종 GDS(gzip), sha256, 재검사 기록, 제출 zip과 그 검사 기록, 신청서용 DRC·LVS 화면
-  sim/chip/chip_sim.py    칩 코어 전체 트랜지스터 모의(쓰기·읽기·결함 주입·방향 보기를 ECC 모델과 비교)
-docs/                     최종 보고서(report.md), 안내(guide.md), 사양, 검증 기록, 그림(img/)
-```
+| Check | Result |
+|---|---|
+| Cell write and read, 5 corners × 0/27/125 °C, VDD 4.5–5.5 V | all 45 conditions pass: write ≤ 0.41 ns, read ≤ 1.23 ns, hold SNM ≥ 1.26 V |
+| Failure points at TT 27 °C | retention 0.37 V (corners 0.25–0.49 V), read Vmin (VDDA) 1.42 V (1.27–1.50 V), write Vmin (VDDW) about 1.35 V (1.2–1.5 V, extracted macro with bit-line parasitics) |
+| Whole core after layout (4,236 devices, 12,041 parasitic capacitors) | TT 27 °C 5 V, SS 125 °C 4.5 V, FF 0 °C 5.5 V and VDDA = VDDW = 2.0 V: all 25 reads match the ECC model |
+| Logic | 235,865 comparisons on RTL, gate-level and placed netlists; all 2,048 inputs of `ecc_dec` |
+| DRC | full chip 0 violations (KLayout, 115 ETRI rules); 73 Calibre-only rules and antenna rules checked by script: 0 |
+| LVS | chip core matches at transistor level (Netgen: 2,224 nfet, 1,758 pfet, 1,909 nets) |
+| Operation | a few kHz to 1 MHz clock for measurement (simulated with a 200 ns period), about 0.9 mA average VDD current (FF 0 °C 5.5 V) |
 
-PDK 파일(모델, 덱 원본, GPIO, 패드 프레임)은 저장소에 넣지 않는다. 모델은 `scripts/get-models.sh`가 킷에 들어 있는 PDK 압축에서 꺼내고, `.gitignore`가 그 폴더를 뺀다. 표준셀은 공개 킷(GPL-3.0)의 것이고 `ctrl/macro`에는 그 셀로 만든 배치 결과만 있다.
+All checks use open-source tools; the official ETRI Calibre deck was not run. Parasitics come from Magic extraction (capacitance only, scaled by 1.5).
 
-## 개발환경
+## Measurement plan
 
-### Codespaces (권장)
+The packaged chip (28-pin SOP) sits in a socket board and is shielded from light during low-voltage tests. VDD stays at 5 V. VDDA and VDDW are set in mV steps between 0 and 5 V and never go above VDD. A 5 V MCU board drives the 15 inputs and reads the 6 outputs at a few kHz to 1 MHz, and a PC program runs the supplies and the MCU together.
 
-저장소에서 Code → Codespaces로 만들면 `.devcontainer`가 이미지(`hpretl/iic-osic-tools-devcontainer:2026.10`)를 받고 `scripts/setup-all.sh`를 실행한다. 4코어 이상을 권장한다. GUI(Magic, KLayout, Xschem)는 포트 6080의 noVNC 데스크톱에서 연다.
+1. Basic operation at VDD = VDDA = VDDW = 5 V: every word reads back with SEC = DED = 0.
+2. Logic fault injection at every bit position: 1 bit is corrected (SEC), 2 bits are detected (DED), 3 bits are miscorrected (SEC). The raw view confirms the stored bits.
+3. Retention: write at 5 V, hold VDDA = VDDW at V_hold for 30 s or more, read at 5 V. V_hold goes down in 10 mV steps from 0.60 V.
+4. Read and write Vmin: read with VDDA (= VDDW) lowered; write with VDDW lowered and read back at 5 V.
+5. Direction-aware decoding: under the conditions of step 4, read the same word as a normal read, in the direction view and in the raw view, and sort each result into corrected, detected or silent (wrong data).
+6. If the array does not work, run steps 2 and 5 on address 15.
+
+About 20 packaged chips go through the same steps, giving per-chip retention voltage and Vmin, and for both decoders the share of corrected, detected and silent results.
+
+## Submission
+
+- Run: MyChip 2026 round 4 (design database due 2026-12-07)
+- File: [`designs/etri050/chip/final/ecc_sram_Top.zip`](designs/etri050/chip/final), one uncompressed GDSII `ecc_sram_Top.gds`, top cell `ecc_sram_Top`
+- GDS sha256: `14540645e848601ef3632b1caaeb947d719e1383ceb974edd8282521dd72a1eb`
+- The same folder holds the gzipped GDS, the full check log (`check_report.txt`) and the DRC and LVS screenshots.
+
+## Repository
+
+| Path | Contents |
+|---|---|
+| `designs/etri050/gen/` | layout generators: 8T cell and array (`sram8t.py`), column circuits and SRAM macro (`colper.py`), decaps (`decap.py`) |
+| `designs/etri050/ctrl/` | `ecc_fi_ctrl` and `ecc_dec`: RTL, testbenches, synthesis, qflow place and route; `macro/` holds the frozen blocks |
+| `designs/etri050/chip/` | pad ring (`pins.csv`), chip assembly (`assemble.py`), core LVS (`core_lvs.py`), `check_all.sh`; `final/` holds the submission |
+| `designs/etri050/sim/` | transistor-level simulation of the cell (`cell/`), array and macro (`post/`) and whole core (`chip/`) |
+| `scripts/` | setup (`setup-all.sh`, `etri050-env.sh`, `smoke-test.sh`), extra rule checks (`extra_checks.sh`), qflow clean-up (`fill_notches.py`, `snap_grid.py`), GDS checks (`mychip_gds_check.py`, `tap_check.py`, `float_metal.py`, `gds_xor.py`), figures (`render_gds.py`, `doc_figures.py`) |
+| `docs/` | report, spec, verification log, guide and figures (`img/`) |
+| `.devcontainer/` | GitHub Codespaces setup (IIC-OSIC-TOOLS image with a noVNC desktop) |
+
+PDK files (models, original rule decks, GPIO, pad frame) are not in this repository. `scripts/get-models.sh` extracts the models from the PDK archive in the design kit, and `.gitignore` keeps that folder out. Standard cells come from the public design kit (GPL-3.0); `ctrl/macro` only holds placed-and-routed results built from them.
+
+## Environment
+
+GitHub Codespaces (recommended): create a codespace from this repository. `.devcontainer` pulls `hpretl/iic-osic-tools-devcontainer:2026.10` and runs `scripts/setup-all.sh`. Use 4 cores or more. GUI tools (Magic, KLayout, Xschem) open on the noVNC desktop on port 6080.
 
 ```bash
-bash scripts/smoke-test.sh          # 도구, 킷, 모델, DRC/LVS 한 바퀴
+bash scripts/smoke-test.sh          # tools, kit, models, one DRC/LVS round
 ```
 
-### 로컬 Linux
+<details>
+<summary>Local Linux</summary>
 
-같은 이미지를 Docker로 쓰는 것이 가장 간단하다. 배포판 패키지로 맞출 때 필요한 것:
+The same image under Docker is the easiest. With distribution packages you need:
 
-- magic 8.3, netgen, klayout 0.28 이상(파이썬 모듈 포함), ngspice 42, iverilog 12, yosys, python3 + numpy
-- 배포판 KLayout의 파이썬 모듈이 쓰는 파이썬과 `python3`이 다르면 `pip install klayout`으로 모듈만 따로 넣는다(Ubuntu 24.04 + Python 3.13: klayout 0.30.13)
-- qflow 빌드: `libxt-dev libx11-dev`, graywolf 실행: `libgsl27 libgslcblas0`
-- Ubuntu의 netgen은 `netgen-lvs`라는 이름이다. `ln -s /usr/bin/netgen-lvs /usr/local/bin/netgen`
+- magic 8.3, netgen, klayout 0.28 or later (with its Python module), ngspice 42, iverilog 12, yosys, python3 + numpy
+- if the distribution's KLayout Python module is built for a different Python than `python3`, install the module alone with `pip install klayout` (Ubuntu 24.04 + Python 3.13: klayout 0.30.13)
+- qflow build: `libxt-dev libx11-dev`; graywolf runtime: `libgsl27 libgslcblas0`
+- Ubuntu installs netgen as `netgen-lvs`: `ln -s /usr/bin/netgen-lvs /usr/local/bin/netgen`
 
-그다음 `bash scripts/setup-all.sh`, `source scripts/etri050-env.sh`.
+Then run `bash scripts/setup-all.sh` and `source scripts/etri050-env.sh`.
 
-## 실행
+</details>
+
+## Run
+
+```bash
+source scripts/etri050-env.sh
+# rebuild every block and the chip from source and run all checks
+# (with --save, a chip that passes everything is stored in chip/final)
+bash designs/etri050/chip/check_all.sh
+```
+
+<details>
+<summary>Step by step</summary>
 
 ```bash
 source scripts/etri050-env.sh
 
-# 셀·어레이 생성 + Magic DRC, KLayout DRC(킷 덱), LVS
+# 8T cell and array: generate, Magic DRC, KLayout DRC (kit deck), LVS
 python3 designs/etri050/gen/sram8t.py all --check
-python3 designs/etri050/gen/colper.py --check            # 어레이 + 컬럼 회로 = sram_macro
-bash scripts/extra_checks.sh designs/etri050/sram/build/sram_array.gds designs/etri050/sram/build/sram_macro.gds
+python3 designs/etri050/gen/colper.py --check   # array + column circuits = sram_macro
+bash scripts/extra_checks.sh designs/etri050/sram/build/sram_array.gds \
+    designs/etri050/sram/build/sram_macro.gds
 
-# 셀 모의 (결과는 designs/etri050/sim/cell/build)
-python3 designs/etri050/sim/cell/sweep_basic.py            # 45조건 쓰기·읽기·트립·keeper
-python3 designs/etri050/sim/cell/sweep_vdda.py             # 읽기 Vmin(VDDA), 셀을 뒤집는 주입 전류
-python3 designs/etri050/sim/cell/drv_butterfly.py nominal  # 유지 SNM, 보존 전압(코너)
-python3 designs/etri050/sim/cell/drv_mc_small.py TT 27 200 12 15   # 보존 전압 퍼짐(Vt 불일치 가정)
-python3 designs/etri050/sim/cell/retention_time.py         # VDDA를 낮춘 채 버티는 시간
-python3 designs/etri050/sim/cell/write_dir.py              # VDDW를 낮췄을 때 쓰기 실패 방향(0 → 1만)
+# cell simulation (results in designs/etri050/sim/cell/build)
+# 45 conditions: write, read, trip point, keeper
+python3 designs/etri050/sim/cell/sweep_basic.py
+# read Vmin (VDDA), current that flips a cell
+python3 designs/etri050/sim/cell/sweep_vdda.py
+# hold SNM, retention voltage (corners)
+python3 designs/etri050/sim/cell/drv_butterfly.py nominal
+# retention voltage spread (assumed Vt mismatch)
+python3 designs/etri050/sim/cell/drv_mc_small.py TT 27 200 12 15
+# how long data survives with VDDA lowered
+python3 designs/etri050/sim/cell/retention_time.py
+# write failure direction with VDDW lowered (0 → 1 only)
+python3 designs/etri050/sim/cell/write_dir.py
 
-# 어레이 후모의(컬럼 회로는 회로도), 매크로 후모의(그린 컬럼 회로)
+# post-layout: array (column circuits as schematic), macro (drawn column circuits)
 python3 designs/etri050/sim/post/array_post.py
 python3 designs/etri050/sim/post/array_post.py --macro
 
-# 디커플링
+# decoupling
 python3 designs/etri050/gen/decap.py --check
 
-# 제어 블록과 복호 블록
-make -C designs/etri050/ctrl sim dec_sim synth gatesim mutants   # RTL, 전수 시험, 합성, 게이트 수준, 틀린 RTL
-make -C designs/etri050/ctrl flow dec_flow qflowsim             # qflow 배치·배선, 검사, 배치 후 넷리스트 시험
-bash designs/etri050/ctrl/freeze_macro.sh                       # ctrl/macro 갱신
+# control and decoder blocks
+# RTL, exhaustive decoder test, synthesis, gate level, mutated RTL
+make -C designs/etri050/ctrl sim dec_sim synth gatesim mutants
+# qflow place and route, checks, placed-netlist test
+make -C designs/etri050/ctrl flow dec_flow qflowsim
+bash designs/etri050/ctrl/freeze_macro.sh   # update ctrl/macro
 TOP=ecc_dec bash designs/etri050/ctrl/freeze_macro.sh
-bash scripts/extra_checks.sh designs/etri050/ctrl/build/qflow/layout/ecc_fi_ctrl_F_grid.gds \
+bash scripts/extra_checks.sh \
+    designs/etri050/ctrl/build/qflow/layout/ecc_fi_ctrl_F_grid.gds \
     designs/etri050/ctrl/build/qflow_ecc_dec/layout/ecc_dec_F_grid.gds
 
-# 패드 링, 칩 조립과 검사
+# pad ring, chip assembly and checks
 bash designs/etri050/chip/run_pad_ring.sh
-python3 designs/etri050/chip/assemble.py                 # build/ecc_sram_Top.gds
+python3 designs/etri050/chip/assemble.py   # build/ecc_sram_Top.gds
 etri-drc-klayout designs/etri050/chip/build/ecc_sram_Top.gds
-BASELINE=designs/etri050/chip/build/ecc_sram_Pad.gds bash scripts/extra_checks.sh designs/etri050/chip/build/ecc_sram_Top.gds
+BASELINE=designs/etri050/chip/build/ecc_sram_Pad.gds \
+    bash scripts/extra_checks.sh designs/etri050/chip/build/ecc_sram_Top.gds
 python3 designs/etri050/chip/core_lvs.py
-python3 scripts/mychip_gds_check.py --top ecc_sram_Top designs/etri050/chip/build/ecc_sram_Top.gds
+python3 scripts/mychip_gds_check.py --top ecc_sram_Top \
+    designs/etri050/chip/build/ecc_sram_Top.gds
 python3 designs/etri050/sim/chip/chip_sim.py
-
-# 위 전체를 한 번에: 블록·칩 다시 만들기와 모든 검사 (--save: 통과하면 chip/final에 저장)
-bash designs/etri050/chip/check_all.sh
 ```
 
-## 작업 규칙
+</details>
 
-- 블록마다 DRC(Magic, 킷 KLayout 덱, `extra_checks.sh`) 0과 LVS 일치를 확인한 뒤 올린다
-- 모의 결과 수치는 `docs/verification.md`에 남긴다
+Before committing a block, check that DRC (Magic, the kit KLayout deck and `extra_checks.sh`) is 0 and LVS matches, and record simulation numbers in `docs/verification.md`.
+
+## Documents (Korean)
+
+- [docs/report.md](docs/report.md): final report (goal, structure, operation, verification, submission, measurement)
+- [docs/spec.md](docs/spec.md): specification, code, fault-injection modes, pinout, timing, measurement plan
+- [docs/verification.md](docs/verification.md): verification log with every number and decision
+- [docs/guide.md](docs/guide.md): what each part does and how to open the results in Codespaces
